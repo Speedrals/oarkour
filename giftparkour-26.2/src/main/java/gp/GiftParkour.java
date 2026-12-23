@@ -12,6 +12,7 @@ import net.minecraft.commands.Commands;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -35,15 +36,17 @@ public class GiftParkour implements ModInitializer {
     private final Path file = FabricLoader.getInstance().getConfigDir().resolve("giftparkour.properties");
     private final Deque<String[]> queue = new ArrayDeque<>();
     private HttpServer http;
-    private int level = 0;
-    private long ticks = 0, shield = 0;
-    private boolean running = false, paused = false;
+    private int level = 0, charges = 0, extra = 0;
+    private long ticks = 0, shield = 0, resetIn = 0;
+    private boolean running = false, paused = false, punch = true;
+    private long now = 0, notifUntil = 0;
+    private String notifUser = "", notifGift = "";
 
     @Override
     public void onInitialize() {
         if (Files.exists(file)) try (var in = Files.newInputStream(file)) { data.load(in); } catch (IOException e) { e.printStackTrace(); }
         ServerLifecycleEvents.SERVER_STARTED.register(this::startHttp);
-        ServerLifecycleEvents.SERVER_STOPPING.register(s -> { if (http != null) http.stop(0); queue.clear(); running = false; });
+        ServerLifecycleEvents.SERVER_STOPPING.register(s -> { if (http != null) http.stop(0); queue.clear(); running = false; resetIn = 0; });
         ServerTickEvents.END_SERVER_TICK.register(this::tick);
 
         CommandRegistrationCallback.EVENT.register((d, access, env) -> d.register(
@@ -58,7 +61,7 @@ public class GiftParkour implements ModInitializer {
                 })))
                 .then(Commands.literal("start").executes(c -> {
                     ServerPlayer p = c.getSource().getPlayerOrException();
-                    level = 0; ticks = 0; shield = 0; running = true;
+                    level = 0; charges = 0; extra = 0; punch = true; ticks = 0; shield = 0; resetIn = 0; running = true;
                     goTo(p, 0);
                     return 1;
                 }))
@@ -90,7 +93,7 @@ public class GiftParkour implements ModInitializer {
                     }
                     int n = 1;
                     try { n = Math.max(1, Math.min(100, Integer.parseInt(q.getOrDefault("n", "1")))); } catch (NumberFormatException ignored) { }
-                    String[] job = {q.getOrDefault("do", ""), "" + n, q.getOrDefault("by", "Penonton")};
+                    String[] job = {q.getOrDefault("do", ""), "" + n, q.getOrDefault("by", "Penonton"), q.getOrDefault("gift", "Gift")};
                     server.execute(() -> { if (queue.size() < 500) queue.add(job); });
                 }
                 x.sendResponseHeaders(ok ? 204 : 403, -1);
@@ -104,10 +107,16 @@ public class GiftParkour implements ModInitializer {
         var players = server.getPlayerList().getPlayers();
         if (players.isEmpty()) return;
         ServerPlayer p = players.get(0);
+        now++;
         if (!p.isAlive()) return;
         if (shield > 0) {
             shield--;
             if (shield % 5 == 0) p.level().sendParticles(ParticleTypes.END_ROD, p.getX(), p.getY() + 1, p.getZ(), 4, 0.6, 0.8, 0.6, 0);
+        }
+        if (resetIn > 0 && --resetIn == 0) {
+            level = 0; ticks = 0; running = true;
+            goTo(p, 0);
+            announce(p, "KENA RESET", SoundEvents.ANVIL_LAND);
         }
         if (running) {
             ticks++;
@@ -123,6 +132,9 @@ public class GiftParkour implements ModInitializer {
         if (server.getTickCount() % 2 == 0) {
             String text = "Level " + level + "/100  |  " + time(ticks);
             if (shield > 0) text += "  |  Perisai " + (shield / 20) + "s";
+            text += punch ? "  |  Punch ON" : "  |  Punch OFF";
+            if (charges > 0) text += "  |  Shield x" + charges;
+            if (resetIn > 0) text += "  |  RESET dalam " + ((resetIn + 19) / 20) + "s";
             p.sendOverlayMessage(Component.literal(text));
         }
     }
@@ -130,8 +142,35 @@ public class GiftParkour implements ModInitializer {
     private void run(ServerPlayer p, String[] job) {
         String type = job[0];
         int n = Integer.parseInt(job[1]);
-        boolean bad = List.of("hit", "gust", "explode", "nausea", "slow", "jump", "levitate", "down", "reset").contains(type);
+        if (type.equals("notif")) {
+            notifUser = job[2];
+            notifGift = (job.length > 3 ? job[3] : "Gift") + " x" + n;
+            notifUntil = now + 60;
+            showTitle(p, "\u00a7e" + notifUser, notifGift);
+            p.level().playSound(null, p.blockPosition(), SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1f, 1.5f);
+            return;
+        }
+        if (type.equals("punch")) {
+            punch = !punch;
+            announce(p, punch ? "PUNCH ON" : "PUNCH OFF", SoundEvents.PLAYER_LEVELUP);
+            return;
+        }
+        if (type.equals("hit") && !punch) return;
+        boolean bad = List.of("hit", "gust", "explode", "nausea", "slow", "jump", "levitate", "down", "reset", "countdown").contains(type);
         if (bad && shield > 0) { p.sendSystemMessage(Component.literal("Perisai menahan " + type + " dari " + job[2])); return; }
+        if (bad && charges > 0) {
+            charges--;
+            announce(p, "DITAHAN! Sisa shield " + charges, SoundEvents.PLAYER_LEVELUP);
+            return;
+        }
+        // Saat level penuh, tiap 2 level naik jadi 1 shield
+        if (type.equals("up") && level >= 100) {
+            extra += n;
+            charges += extra / 2;
+            extra %= 2;
+            announce(p, "Shield x" + charges, SoundEvents.PLAYER_LEVELUP);
+            return;
+        }
         Vec3 look = p.getLookAngle();
         double angle = p.getRandom().nextDouble() * Math.PI * 2;
         switch (type) {
@@ -153,6 +192,18 @@ public class GiftParkour implements ModInitializer {
                 goTo(p, level);
             }
             case "reset" -> { level = 0; goTo(p, 0); }
+            case "countdown" -> {
+                if (resetIn > 0) return;
+                resetIn = n * 20L;
+                announce(p, "AWAS RESET! " + n + " detik", SoundEvents.ANVIL_LAND);
+                return;
+            }
+            case "save" -> {
+                if (resetIn == 0) return;
+                resetIn = 0;
+                announce(p, "RESET BATAL", SoundEvents.PLAYER_LEVELUP);
+                return;
+            }
             case "shield" -> shield = seconds(n) * 20L;
             case "break" -> shield = 0;
             default -> { return; }
@@ -177,8 +228,15 @@ public class GiftParkour implements ModInitializer {
     }
 
     private void announce(ServerPlayer p, String text, SoundEvent sound) {
-        p.connection.send(new ClientboundSetTitleTextPacket(Component.literal(text)));
+        // Kalau notif gift masih tampil, efeknya ditulis di bawah nama gift
+        if (now < notifUntil) showTitle(p, "\u00a7e" + notifUser, notifGift + "  >  " + text);
+        else showTitle(p, text, "");
         p.level().playSound(null, p.blockPosition(), sound, SoundSource.PLAYERS, 1f, 1f);
+    }
+
+    private void showTitle(ServerPlayer p, String title, String subtitle) {
+        p.connection.send(new ClientboundSetSubtitleTextPacket(Component.literal(subtitle)));
+        p.connection.send(new ClientboundSetTitleTextPacket(Component.literal(title)));
     }
 
     private void finish(ServerPlayer p) {
