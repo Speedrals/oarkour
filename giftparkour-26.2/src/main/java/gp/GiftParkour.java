@@ -112,8 +112,8 @@ public class GiftParkour implements ModInitializer {
         if (running) {
             ticks++;
             // Naik level otomatis saat checkpoint berikutnya diinjak
-            Vec3 next = checkpoint(level + 1);
-            if (next != null && p.position().distanceTo(next) < 1.5) {
+            if (p.isInLava()) goTo(p, level);
+            if (reached(p, level + 1)) {
                 level++;
                 announce(p, "LEVEL UP " + level, SoundEvents.PLAYER_LEVELUP);
                 if (checkpoint(level + 1) == null) finish(p);
@@ -189,6 +189,17 @@ public class GiftParkour implements ModInitializer {
     }
 
     private static String time(long t) { return String.format("%d:%02d.%d", t / 1200, t / 20 % 60, t % 20 / 2); }
+
+    private boolean reached(ServerPlayer p, int n) {
+        String s = data.getProperty("zone" + n);
+        if (s == null) {
+            Vec3 v = checkpoint(n);
+            return v != null && p.position().distanceTo(v) < 1.5;
+        }
+        String[] a = s.split(",");
+        return p.getX() >= Double.parseDouble(a[0]) && p.getZ() >= Double.parseDouble(a[1])
+            && p.getX() < Double.parseDouble(a[2]) && p.getZ() < Double.parseDouble(a[3]);
+    }
 
     private Vec3 checkpoint(int n) {
         String s = data.getProperty("cp" + n);
