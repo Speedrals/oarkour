@@ -1,0 +1,203 @@
+package gp;
+
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.sun.net.httpserver.HttpServer;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.commands.Commands;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.phys.Vec3;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+
+public class GiftParkour implements ModInitializer {
+    private final Properties data = new Properties();
+    private final Path file = FabricLoader.getInstance().getConfigDir().resolve("giftparkour.properties");
+    private final Deque<String[]> queue = new ArrayDeque<>();
+    private HttpServer http;
+    private int level = 0;
+    private long ticks = 0, shield = 0;
+    private boolean running = false, paused = false;
+
+    @Override
+    public void onInitialize() {
+        if (Files.exists(file)) try (var in = Files.newInputStream(file)) { data.load(in); } catch (IOException e) { e.printStackTrace(); }
+        ServerLifecycleEvents.SERVER_STARTED.register(this::startHttp);
+        ServerLifecycleEvents.SERVER_STOPPING.register(s -> { if (http != null) http.stop(0); queue.clear(); running = false; });
+        ServerTickEvents.END_SERVER_TICK.register(this::tick);
+
+        CommandRegistrationCallback.EVENT.register((d, access, env) -> d.register(
+            Commands.literal("gp").requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                .then(Commands.literal("set").then(Commands.argument("level", IntegerArgumentType.integer(0, 100)).executes(c -> {
+                    int n = IntegerArgumentType.getInteger(c, "level");
+                    ServerPlayer p = c.getSource().getPlayerOrException();
+                    data.setProperty("cp" + n, p.getX() + "," + p.getY() + "," + p.getZ());
+                    save();
+                    p.sendSystemMessage(Component.literal("Checkpoint " + n + " disimpan"));
+                    return 1;
+                })))
+                .then(Commands.literal("start").executes(c -> {
+                    ServerPlayer p = c.getSource().getPlayerOrException();
+                    level = 0; ticks = 0; shield = 0; running = true;
+                    goTo(p, 0);
+                    return 1;
+                }))
+                .then(Commands.literal("pause").executes(c -> {
+                    paused = !paused;
+                    c.getSource().getPlayerOrException().sendSystemMessage(Component.literal(paused ? "Aksi dijeda" : "Aksi lanjut"));
+                    return 1;
+                }))
+                .then(Commands.literal("test").then(Commands.argument("aksi", StringArgumentType.word())
+                    .executes(c -> { queue.add(new String[]{StringArgumentType.getString(c, "aksi"), "1", "Tes"}); return 1; })
+                    .then(Commands.argument("nilai", IntegerArgumentType.integer(1, 100)).executes(c -> {
+                        queue.add(new String[]{StringArgumentType.getString(c, "aksi"), "" + IntegerArgumentType.getInteger(c, "nilai"), "Tes"});
+                        return 1;
+                    }))))));
+    }
+
+    /* Hanya menerima dari komputer ini. Header X-Gift mencegah halaman web mengirim aksi. */
+    private void startHttp(MinecraftServer server) {
+        try {
+            http = HttpServer.create(new InetSocketAddress("127.0.0.1", 8765), 0);
+            http.createContext("/action", x -> {
+                boolean ok = "POST".equals(x.getRequestMethod()) && x.getRequestHeaders().containsKey("X-Gift");
+                if (ok) {
+                    Map<String, String> q = new HashMap<>();
+                    String raw = x.getRequestURI().getRawQuery();
+                    if (raw != null) for (String part : raw.split("&")) {
+                        String[] kv = part.split("=", 2);
+                        if (kv.length == 2) q.put(kv[0], URLDecoder.decode(kv[1], StandardCharsets.UTF_8));
+                    }
+                    int n = 1;
+                    try { n = Math.max(1, Math.min(100, Integer.parseInt(q.getOrDefault("n", "1")))); } catch (NumberFormatException ignored) { }
+                    String[] job = {q.getOrDefault("do", ""), "" + n, q.getOrDefault("by", "Penonton")};
+                    server.execute(() -> { if (queue.size() < 500) queue.add(job); });
+                }
+                x.sendResponseHeaders(ok ? 204 : 403, -1);
+                x.close();
+            });
+            http.start();
+        } catch (IOException e) { e.printStackTrace(); }
+    }
+
+    private void tick(MinecraftServer server) {
+        var players = server.getPlayerList().getPlayers();
+        if (players.isEmpty()) return;
+        ServerPlayer p = players.get(0);
+        if (!p.isAlive()) return;
+        if (shield > 0) {
+            shield--;
+            if (shield % 5 == 0) p.level().sendParticles(ParticleTypes.END_ROD, p.getX(), p.getY() + 1, p.getZ(), 4, 0.6, 0.8, 0.6, 0);
+        }
+        if (running) {
+            ticks++;
+            // Naik level otomatis saat checkpoint berikutnya diinjak
+            Vec3 next = checkpoint(level + 1);
+            if (next != null && p.position().distanceTo(next) < 1.5) {
+                level++;
+                announce(p, "LEVEL UP " + level, SoundEvents.PLAYER_LEVELUP);
+                if (checkpoint(level + 1) == null) finish(p);
+            }
+        }
+        if (!paused && server.getTickCount() % 10 == 0 && !queue.isEmpty()) run(p, queue.poll());
+        if (server.getTickCount() % 2 == 0) {
+            String text = "Level " + level + "/100  |  " + time(ticks);
+            if (shield > 0) text += "  |  Perisai " + (shield / 20) + "s";
+            p.sendOverlayMessage(Component.literal(text));
+        }
+    }
+
+    private void run(ServerPlayer p, String[] job) {
+        String type = job[0];
+        int n = Integer.parseInt(job[1]);
+        boolean bad = List.of("hit", "gust", "explode", "nausea", "slow", "jump", "levitate", "down", "reset").contains(type);
+        if (bad && shield > 0) { p.sendSystemMessage(Component.literal("Perisai menahan " + type + " dari " + job[2])); return; }
+        Vec3 look = p.getLookAngle();
+        double angle = p.getRandom().nextDouble() * Math.PI * 2;
+        switch (type) {
+            case "hit" -> push(p, Math.cos(angle) * 0.4 * Math.min(n, 3), 0.35, Math.sin(angle) * 0.4 * Math.min(n, 3));
+            case "gust" -> push(p, -look.x, 0.8, -look.z);
+            case "explode" -> {
+                p.level().sendParticles(ParticleTypes.EXPLOSION, p.getX(), p.getY() + 1, p.getZ(), 3, 0.5, 0.5, 0.5, 0);
+                push(p, Math.cos(angle) * 1.2, 0.9, Math.sin(angle) * 1.2);
+            }
+            // nilai = durasi dalam detik
+            case "nausea" -> p.addEffect(new MobEffectInstance(MobEffects.NAUSEA, seconds(n) * 20, 0));
+            case "slow" -> p.addEffect(new MobEffectInstance(MobEffects.SLOWNESS, seconds(n) * 20, 1));
+            case "jump" -> p.addEffect(new MobEffectInstance(MobEffects.JUMP_BOOST, seconds(n) * 20, 1));
+            case "levitate" -> p.addEffect(new MobEffectInstance(MobEffects.LEVITATION, seconds(n) * 20, 0));
+            case "up", "down" -> {
+                int target = Math.max(0, Math.min(100, level + (type.equals("up") ? n : -n)));
+                while (target > 0 && checkpoint(target) == null) target--;
+                level = target;
+                goTo(p, level);
+            }
+            case "reset" -> { level = 0; goTo(p, 0); }
+            case "shield" -> shield = seconds(n) * 20L;
+            case "break" -> shield = 0;
+            default -> { return; }
+        }
+        String title = switch (type) { case "up" -> "LEVEL UP " + level; case "down" -> "LEVEL DOWN " + level; default -> job[2] + ": " + type; };
+        announce(p, title, type.equals("break") ? SoundEvents.ANVIL_LAND : SoundEvents.PLAYER_LEVELUP);
+    }
+
+    private static int seconds(int n) { return n == 1 ? 10 : n; }
+
+    private void push(ServerPlayer p, double x, double y, double z) {
+        p.setDeltaMovement(x, y, z);
+        p.connection.send(new ClientboundSetEntityMotionPacket(p));
+    }
+
+    private void goTo(ServerPlayer p, int n) {
+        Vec3 v = checkpoint(n);
+        if (v == null) return;
+        push(p, 0, 0, 0);
+        p.teleportTo(v.x, v.y, v.z);
+        p.resetFallDistance();
+    }
+
+    private void announce(ServerPlayer p, String text, SoundEvent sound) {
+        p.connection.send(new ClientboundSetTitleTextPacket(Component.literal(text)));
+        p.level().playSound(null, p.blockPosition(), sound, SoundSource.PLAYERS, 1f, 1f);
+    }
+
+    private void finish(ServerPlayer p) {
+        running = false;
+        long best = Long.parseLong(data.getProperty("best", "0"));
+        if (best == 0 || ticks < best) { data.setProperty("best", "" + ticks); save(); best = ticks; }
+        p.sendSystemMessage(Component.literal("Finish " + time(ticks) + " | Rekor " + time(best)));
+    }
+
+    private static String time(long t) { return String.format("%d:%02d.%d", t / 1200, t / 20 % 60, t % 20 / 2); }
+
+    private Vec3 checkpoint(int n) {
+        String s = data.getProperty("cp" + n);
+        if (s == null) return null;
+        String[] a = s.split(",");
+        return new Vec3(Double.parseDouble(a[0]), Double.parseDouble(a[1]), Double.parseDouble(a[2]));
+    }
+
+    private void save() {
+        try (var out = Files.newOutputStream(file)) { data.store(out, "Gift Parkour"); } catch (IOException e) { e.printStackTrace(); }
+    }
+}

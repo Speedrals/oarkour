@@ -1,0 +1,2 @@
+{ "name": "gp-connector", "type": "module", "private": true,
+  "dependencies": { "tiktok-live-connector": "2.6.0" } }

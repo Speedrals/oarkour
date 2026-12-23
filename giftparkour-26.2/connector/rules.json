@@ -1,0 +1,12 @@
+{
+  "gifts": {
+    "Rose": { "do": "up", "n": 1 },
+    "Heart Me": { "do": "hit", "n": 3 },
+    "Coffee": { "do": "explode", "n": 1 }
+  },
+  "coins": [
+    { "min": 100, "do": "shield", "n": 45 },
+    { "min": 10, "do": "levitate", "n": 5 },
+    { "min": 1, "do": "hit", "n": 1 }
+  ]
+}
