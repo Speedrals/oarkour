@@ -11,6 +11,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundHurtAnimationPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
@@ -34,7 +35,8 @@ import java.util.*;
 public class GiftParkour implements ModInitializer {
     private final Properties data = new Properties();
     private final Path file = FabricLoader.getInstance().getConfigDir().resolve("giftparkour.properties");
-    private final Deque<String[]> queue = new ArrayDeque<>();
+    private final Deque<String[]> queue = new ArrayDeque<>(), hits = new ArrayDeque<>();
+    private long nextHit = 0;
     private HttpServer http;
     private int level = 0, charges = 0, extra = 0;
     private long ticks = 0, shield = 0, resetIn = 0;
@@ -46,7 +48,7 @@ public class GiftParkour implements ModInitializer {
     public void onInitialize() {
         if (Files.exists(file)) try (var in = Files.newInputStream(file)) { data.load(in); } catch (IOException e) { e.printStackTrace(); }
         ServerLifecycleEvents.SERVER_STARTED.register(this::startHttp);
-        ServerLifecycleEvents.SERVER_STOPPING.register(s -> { if (http != null) http.stop(0); queue.clear(); running = false; resetIn = 0; });
+        ServerLifecycleEvents.SERVER_STOPPING.register(s -> { if (http != null) http.stop(0); queue.clear(); hits.clear(); running = false; resetIn = 0; });
         ServerTickEvents.END_SERVER_TICK.register(this::tick);
 
         CommandRegistrationCallback.EVENT.register((d, access, env) -> d.register(
@@ -128,7 +130,12 @@ public class GiftParkour implements ModInitializer {
                 if (checkpoint(level + 1) == null) finish(p);
             }
         }
-        if (!paused && server.getTickCount() % 10 == 0 && !queue.isEmpty()) run(p, queue.poll());
+        // Pukulan pertama langsung; berikutnya menyusul 0,4 detik supaya terpental satu per satu
+        while (!paused && !queue.isEmpty()) {
+            String[] job = queue.poll();
+            if (job[0].equals("hit")) hits.add(job); else run(p, job);
+        }
+        if (!paused && now >= nextHit && !hits.isEmpty()) { run(p, hits.poll()); nextHit = now + 8; }
         if (server.getTickCount() % 2 == 0) {
             String text = "Level " + level + "/100  |  " + time(ticks);
             if (shield > 0) text += "  |  Perisai " + (shield / 20) + "s";
@@ -174,7 +181,14 @@ public class GiftParkour implements ModInitializer {
         Vec3 look = p.getLookAngle();
         double angle = p.getRandom().nextDouble() * Math.PI * 2;
         switch (type) {
-            case "hit" -> push(p, Math.cos(angle) * 0.4 * Math.min(n, 3), 0.35, Math.sin(angle) * 0.4 * Math.min(n, 3));
+            case "hit" -> {
+                // dorong berlawanan arah pandang, supaya terasa walau sedang lari
+                double power = 0.6 + 0.4 * Math.min(n, 3);
+                double yaw = Math.toRadians(p.getYRot());
+                push(p, Math.sin(yaw) * power, 0.45, -Math.cos(yaw) * power);
+                p.connection.send(new ClientboundHurtAnimationPacket(p));
+                p.level().playSound(null, p.blockPosition(), SoundEvents.PLAYER_HURT, SoundSource.PLAYERS, 1f, 1f);
+            }
             case "gust" -> push(p, -look.x, 0.8, -look.z);
             case "explode" -> {
                 p.level().sendParticles(ParticleTypes.EXPLOSION, p.getX(), p.getY() + 1, p.getZ(), 3, 0.5, 0.5, 0.5, 0);
