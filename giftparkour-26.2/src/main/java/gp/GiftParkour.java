@@ -15,6 +15,7 @@ import net.minecraft.network.protocol.game.ClientboundHurtAnimationPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
+import net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvent;
@@ -119,6 +120,12 @@ public class GiftParkour implements ModInitializer {
             level = 0; ticks = 0; running = true;
             goTo(p, 0);
             announce(p, "KENA RESET", SoundEvents.ANVIL_LAND);
+        }
+        // Angka besar di tengah layar, ganti tiap detik
+        if (resetIn > 0 && resetIn % 20 == 0) {
+            String bawah = now < notifUntil ? notifUser + "  " + notifGift : "AWAS RESET!";
+            showTitle(p, "\u00a7c\u00a7l" + (resetIn / 20), bawah, 0, 25, 0);
+            p.level().playSound(null, p.blockPosition(), SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 1f, 1f);
         }
         if (running) {
             ticks++;
@@ -249,6 +256,11 @@ public class GiftParkour implements ModInitializer {
     }
 
     private void showTitle(ServerPlayer p, String title, String subtitle) {
+        showTitle(p, title, subtitle, 10, 70, 20);
+    }
+
+    private void showTitle(ServerPlayer p, String title, String subtitle, int muncul, int tahan, int hilang) {
+        p.connection.send(new ClientboundSetTitlesAnimationPacket(muncul, tahan, hilang));
         p.connection.send(new ClientboundSetSubtitleTextPacket(Component.literal(subtitle)));
         p.connection.send(new ClientboundSetTitleTextPacket(Component.literal(title)));
     }
